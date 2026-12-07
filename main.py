@@ -15,7 +15,7 @@ ALLOWED_CHANNEL_IDS = []  # để trống nếu cho phép mọi kênh
 # Các kênh trong danh sách này: bot trả lời MỌI tin nhắn, không cần @bot hay !ai.
 # Lấy ID kênh: bật Developer Mode trong Discord (User Settings > Advanced) rồi
 # chuột phải/nhấn giữ vào kênh > Copy Channel ID.
-FREE_CHAT_CHANNEL_IDS = [1546038473880772630, 1535321335306264668]  # thay bằng ID kênh thật, để trống [] nếu không dùng
+FREE_CHAT_CHANNEL_IDS = [1560973899045408870, 1560973899045408870]  # thay bằng ID kênh thật, để trống [] nếu không dùng
 SYSTEM_PROMPT = (
     "Bạn là một người bạn thân đang nhắn tin, không phải trợ lý AI trang trọng. "
     "Nói chuyện tự nhiên, xưng hô kiểu bạn bè (tao/mày, t/m, hoặc mình/bạn tùy ngữ cảnh người nhắn dùng), "
@@ -31,8 +31,7 @@ current_system_prompt = SYSTEM_PROMPT  # có thể đổi bằng lệnh !setprom
 # Quota free: 15 request/phút, ~1500 request/ngày cho Flash (có thể đổi tùy thời điểm,
 # kiểm tra lại tại: https://ai.google.dev/gemini-api/docs/rate-limits)
 MODEL_FALLBACK_CHAIN = [
-    "gemini-flash-latest",
-    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash-lite",
 ]
 MAX_HISTORY = 10
 
