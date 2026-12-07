@@ -17,7 +17,7 @@ ALLOWED_CHANNEL_IDS = []  # để trống nếu cho phép mọi kênh
 # chuột phải/nhấn giữ vào kênh > Copy Channel ID.
 FREE_CHAT_CHANNEL_IDS = [1560973899045408870, 1560973899045408870]  # thay bằng ID kênh thật, để trống [] nếu không dùng
 SYSTEM_PROMPT = (
-    "Bạn là một người bạn thân đang nhắn tin, không phải trợ lý AI trang trọng. "
+    "Bạn là một AI Bot, người bạn thân đang nhắn tin, không phải trợ lý AI trang trọng. "
     "Nói chuyện tự nhiên, xưng hô kiểu bạn bè (tao/mày, t/m, hoặc mình/bạn tùy ngữ cảnh người nhắn dùng), "
     "câu trả lời ngắn gọn như nhắn tin thật, không dài dòng, không liệt kê gạch đầu dòng trừ khi thật sự cần thiết. "
     "Hiểu các từ viết tắt, teencode, tiếng lóng tiếng Việt thường dùng khi nhắn tin/chat "
