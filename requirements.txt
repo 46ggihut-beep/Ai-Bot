@@ -1,4 +1,5 @@
 discord.py[voice]
+davey
 openai
 aiohttp
 imageio-ffmpeg
