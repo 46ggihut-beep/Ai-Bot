@@ -518,7 +518,9 @@ async def testtone(interaction: discord.Interaction):
             before_options="-f lavfi",
         )
         vc.play(src)
-        await interaction.response.send_message("Đang phát tiếng bíp 3 giây.")
+        await interaction.response.send_message(
+            f"Đang phát tiếng bíp 3 giây. (opus đã nạp: {discord.opus.is_loaded()})"
+        )
     except Exception as e:
         await interaction.response.send_message(f"Lỗi: {e}", ephemeral=True)
 
