@@ -1,6 +1,10 @@
 import os
+import io
+import re
 import base64
 import asyncio
+import unicodedata
+import aiohttp
 from aiohttp import web
 import discord
 from discord import app_commands
@@ -52,6 +56,21 @@ RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 RETRIES_PER_MODEL = 2  # số lần thử lại cho MỖI model trước khi chuyển sang model kế tiếp
 BASE_DELAY_SECONDS = 2  # 2s, 4s...
 
+# Câu báo lỗi khi tất cả model đều thất bại (câu này sẽ KHÔNG được đọc to trong voice)
+ERROR_REPLY = "Xin lỗi, hiện tại AI đang quá tải hoặc gặp sự cố, bạn thử lại sau ít phút nhé 🙏"
+
+# ---------- Cấu hình đọc chat bằng giọng (TTS) ----------
+TTS_LANG = "vi"          # ngôn ngữ giọng đọc: 'vi', 'en', 'ja'...
+TTS_CHUNK_CHARS = 180    # Google TTS chỉ nhận ~200 ký tự/lần, tin dài được chia đoạn rồi đọc nối tiếp
+TTS_SPEED = 1.4          # tốc độ đọc: 1.0 = gốc, 1.2-1.4 = nhanh tự nhiên, trên 1.6 bắt đầu khó nghe
+
+# Lấy ffmpeg từ gói imageio-ffmpeg (Render không có sẵn ffmpeg), không có thì dùng ffmpeg của hệ thống
+try:
+    import imageio_ffmpeg
+    FFMPEG_EXE = imageio_ffmpeg.get_ffmpeg_exe()
+except Exception:
+    FFMPEG_EXE = "ffmpeg"
+
 ai_client = AsyncOpenAI(
     api_key=GEMINI_API_KEY,
     base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
@@ -70,6 +89,10 @@ history_cutoff = None  # mốc thời gian reset: khi đọc lại tin cũ từ 
 # Lưu trong RAM nên bot restart sẽ về trạng thái off.
 autotalk_guilds = set()
 commands_synced = False
+
+# Hàng đợi đọc to cho từng server: guild_id -> asyncio.Queue các đoạn text
+tts_queues = {}
+tts_tasks = {}
 
 
 # --- Web server nhỏ chỉ để Render (free tier) thấy app đang "sống" ---
@@ -102,6 +125,164 @@ def is_autotalk(channel):
     """Server chứa kênh này có đang bật /autotalk không."""
     guild = getattr(channel, "guild", None)
     return guild is not None and guild.id in autotalk_guilds
+
+
+# ---------- Đọc chat bằng giọng Google (TTS) - chỉ đọc tin của CHÍNH bot ----------
+# từ viết tắt -> cách đọc (muốn thêm từ mới thì ghi 'viết tắt': 'cách đọc')
+TEENCODE = {
+    "t": "tao", "m": "mày", "mk": "mình", "mik": "mình", "b": "bạn", "e": "em", "ae": "anh em",
+    "mn": "mọi người", "ng": "người", "ny": "người yêu",
+    "k": "không", "ko": "không", "kh": "không", "hk": "không", "kg": "không", "kb": "không biết",
+    "klq": "không liên quan",
+    "j": "gì", "v": "vậy", "z": "vậy", "r": "rồi", "đc": "được", "dc": "được", "đg": "đang",
+    "cx": "cũng", "vs": "với", "ms": "mới", "lm": "làm",
+    "ns": "nói", "nx": "nữa", "bt": "biết", "bik": "biết", "bít": "biết", "thik": "thích",
+    "wa": "quá", "wá": "quá", "qá": "quá", "trc": "trước",
+    "ntn": "như thế nào", "bh": "bây giờ", "bjo": "bao giờ", "hnay": "hôm nay", "hqua": "hôm qua",
+    "ib": "nhắn tin", "rep": "trả lời",
+    "ok": "ô kê", "oke": "ô kê", "vl": "vãi", "vcl": "vãi", "sml": "sấp mặt", "ez": "dễ",
+    "gg": "gi gi", "afk": "đi vắng", "brb": "quay lại ngay",
+}
+
+EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\u200d\ufe0f]")
+
+
+def expand_teencode(text):
+    text = unicodedata.normalize("NFC", text)
+
+    def repl(m):
+        word = m.group(0)
+        key = word.lower()
+        if key not in TEENCODE:
+            return word
+        # "5 m", "50 k" là đơn vị, không đổi
+        if key in ("m", "k", "b") and re.search(r"\d\s*$", text[:m.start()]):
+            return word
+        return TEENCODE[key]
+
+    return re.sub(r"[^\W_]+", repl, text)
+
+
+def clean_for_tts(text):
+    s = str(text)
+    s = re.sub(r"https?://\S+", "", s, flags=re.I)
+    s = re.sub(r"<a?:\w+:\d+>", "", s)          # emoji custom của Discord
+    s = re.sub(r"<[@#][!&]?\d+>", "", s)        # mention user/kênh/role
+    s = re.sub(r"\[[^\]]*\]", "", s)
+    s = re.sub(r"[*_`~|>]+", "", s)             # ký hiệu markdown
+    s = EMOJI_RE.sub("", s)
+    s = re.sub(r"(.)\1{3,}", r"\1\1\1", s)      # kéo dài chữ kiểu "aaaaaa"
+    s = re.sub(r"\s+", " ", s).strip()
+    if not re.search(r"[^\W_]", s):             # không còn chữ/số nào thì khỏi đọc
+        return ""
+    return expand_teencode(s)
+
+
+def split_for_tts(t):
+    """Chia tin dài thành các đoạn ngắn, ưu tiên cắt ở dấu câu rồi tới khoảng trắng."""
+    parts = []
+    while len(t) > TTS_CHUNK_CHARS:
+        head = t[:TTS_CHUNK_CHARS + 1]
+        cut_at = max(head.rfind(p) for p in (". ", ", ", "! ", "? ", "; ")) + 1
+        if cut_at < TTS_CHUNK_CHARS / 2:
+            cut_at = head.rfind(" ")
+        if cut_at <= 0:
+            cut_at = TTS_CHUNK_CHARS
+        parts.append(t[:cut_at].strip())
+        t = t[cut_at:].strip()
+    if t:
+        parts.append(t)
+    return parts
+
+
+async def fetch_tts(text):
+    """Tải file mp3 giọng đọc từ Google Translate TTS."""
+    url = "https://translate.google.com/translate_tts"
+    params = {"ie": "UTF-8", "client": "tw-ob", "tl": TTS_LANG, "q": text}
+    headers = {"User-Agent": "Mozilla/5.0"}
+    timeout = aiohttp.ClientTimeout(total=10)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get(url, params=params, headers=headers) as r:
+            if r.status != 200:
+                raise RuntimeError(f"google tts http {r.status}")
+            return await r.read()
+
+
+async def run_tts(guild):
+    """Đọc lần lượt các đoạn trong hàng đợi của server, đọc xong đoạn này mới sang đoạn sau."""
+    q = tts_queues[guild.id]
+    loop = asyncio.get_running_loop()
+
+    while not q.empty():
+        text = q.get_nowait()
+
+        vc = guild.voice_client
+        if vc is None or not vc.is_connected():
+            clear_tts(guild.id)  # bot không còn ở voice thì bỏ hết
+            break
+
+        try:
+            audio = await fetch_tts(text)
+        except Exception as e:
+            print(f"[TTS] lỗi tải giọng: {e}")
+            continue
+
+        done = asyncio.Event()
+
+        def after(err, done=done):
+            if err:
+                print(f"[TTS] lỗi phát: {err}")
+            loop.call_soon_threadsafe(done.set)
+
+        try:
+            source = discord.FFmpegPCMAudio(
+                io.BytesIO(audio),
+                executable=FFMPEG_EXE,
+                pipe=True,
+                options=f"-filter:a atempo={TTS_SPEED}",  # tăng tốc nhưng giữ nguyên cao độ
+            )
+            vc.play(source, after=after)
+        except Exception as e:
+            print(f"[TTS] không phát được: {e}")
+            continue
+
+        print(f"[TTS] đọc: {text}")
+        try:
+            await asyncio.wait_for(done.wait(), timeout=60)
+        except asyncio.TimeoutError:
+            vc.stop()
+
+
+def speak(guild, text):
+    """Xếp câu vào hàng đợi đọc to. Chỉ đọc khi bot đang ở trong voice của server."""
+    if guild is None:
+        return
+    vc = guild.voice_client
+    if vc is None or not vc.is_connected():
+        return
+
+    clean = clean_for_tts(text)
+    if not clean:
+        return
+
+    q = tts_queues.setdefault(guild.id, asyncio.Queue())
+    for part in split_for_tts(clean):
+        q.put_nowait(part)
+
+    task = tts_tasks.get(guild.id)
+    if task is None or task.done():
+        tts_tasks[guild.id] = asyncio.create_task(run_tts(guild))
+
+
+def clear_tts(guild_id):
+    """Xóa hết hàng đợi đọc của server (dùng khi bot rời voice)."""
+    q = tts_queues.get(guild_id)
+    if q is not None:
+        while not q.empty():
+            try:
+                q.get_nowait()
+            except asyncio.QueueEmpty:
+                break
 
 
 async def load_channel_history(channel, before_message):
@@ -224,7 +405,7 @@ async def generate_reply(history):
                 break
 
     print(f"[Gemini] Tất cả model đều thất bại. Lỗi cuối: {last_error}")
-    return "Xin lỗi, hiện tại AI đang quá tải hoặc gặp sự cố, bạn thử lại sau ít phút nhé 🙏"
+    return ERROR_REPLY
 
 
 # --- Slash command /autotalk on|off (áp dụng cho cả server) ---
@@ -307,6 +488,7 @@ async def leave(interaction: discord.Interaction):
 
     channel_name = voice_client.channel.mention
     try:
+        clear_tts(interaction.guild_id)  # bỏ hết câu đang chờ đọc
         await voice_client.disconnect(force=True)
         await interaction.response.send_message(f"Đã thoát khỏi {channel_name}.")
     except Exception as e:
@@ -392,6 +574,10 @@ async def on_message(message):
     history[:] = history[-MAX_HISTORY:]
 
     await message.reply(reply_text[:2000])
+
+    # Đọc to câu trả lời của CHÍNH bot trong voice (không đọc tin của người dùng, không đọc câu báo lỗi)
+    if reply_text != ERROR_REPLY:
+        speak(message.guild, reply_text[:2000])
 
 
 async def main():
