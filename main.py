@@ -3,6 +3,7 @@ import base64
 import asyncio
 from aiohttp import web
 import discord
+from discord import app_commands
 from openai import AsyncOpenAI, APIStatusError, APIConnectionError
 
 DISCORD_TOKEN = os.environ["DISCORD_TOKEN"]
@@ -44,7 +45,7 @@ MULTI_USER_NOTE = (
 MODEL_FALLBACK_CHAIN = [
     "gemini-3.5-flash-lite",
 ]
-MAX_HISTORY = 10
+MAX_HISTORY = 1000
 
 # Cấu hình retry khi API báo lỗi tạm thời (quá tải / rate limit)
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
@@ -59,9 +60,16 @@ ai_client = AsyncOpenAI(
 intents = discord.Intents.default()
 intents.message_content = True
 bot = discord.Client(intents=intents)
+tree = app_commands.CommandTree(bot)  # để đăng ký slash command
 
 chat_history = {}
 history_cutoff = None  # mốc thời gian reset: khi đọc lại tin cũ từ Discord chỉ lấy tin sau mốc này
+
+# Các SERVER đang bật /autotalk on: bot trả lời MỌI tin nhắn ở MỌI kênh của server đó,
+# bỏ qua yêu cầu ping và whitelist kênh.
+# Lưu trong RAM nên bot restart sẽ về trạng thái off.
+autotalk_guilds = set()
+commands_synced = False
 
 
 # --- Web server nhỏ chỉ để Render (free tier) thấy app đang "sống" ---
@@ -90,10 +98,16 @@ def clean_user_text(content):
     return content.replace(f"<@{bot.user.id}>", "").replace("!ai ", "").strip()
 
 
+def is_autotalk(channel):
+    """Server chứa kênh này có đang bật /autotalk không."""
+    guild = getattr(channel, "guild", None)
+    return guild is not None and guild.id in autotalk_guilds
+
+
 async def load_channel_history(channel, before_message):
     """Đọc lại các tin nhắn trước đó trong kênh Discord để dựng lịch sử chat
     (dùng khi bot vừa khởi động lại và chat_history đang trống)."""
-    is_free = channel.id in FREE_CHAT_CHANNEL_IDS
+    take_all = channel.id in FREE_CHAT_CHANNEL_IDS or is_autotalk(channel)
     history = []
     try:
         past_messages = []
@@ -114,9 +128,9 @@ async def load_channel_history(channel, before_message):
             if content.startswith("!setprompt ") or content.strip() == "!resetprompt":
                 continue
 
-            # Kênh thường: chỉ lấy tin có gọi bot (@bot hoặc !ai), kênh free chat thì lấy hết
+            # Kênh thường: chỉ lấy tin có gọi bot (@bot hoặc !ai); kênh free chat / autotalk thì lấy hết
             addressed = bot.user in m.mentions or content.startswith("!ai ")
-            if not is_free and not addressed:
+            if not take_all and not addressed:
                 continue
 
             text = clean_user_text(content)
@@ -213,9 +227,40 @@ async def generate_reply(history):
     return "Xin lỗi, hiện tại AI đang quá tải hoặc gặp sự cố, bạn thử lại sau ít phút nhé 🙏"
 
 
+# --- Slash command /autotalk on|off (áp dụng cho cả server) ---
+@tree.command(name="autotalk", description="Bật/tắt chế độ bot tự trả lời mọi tin nhắn ở tất cả kênh của server")
+@app_commands.describe(mode="on = trả lời mọi tin ở mọi kênh, off = như cũ (phải ping hoặc kênh whitelist)")
+@app_commands.choices(mode=[
+    app_commands.Choice(name="on", value="on"),
+    app_commands.Choice(name="off", value="off"),
+])
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)  # mặc định chỉ người có quyền Manage Server dùng được
+async def autotalk(interaction: discord.Interaction, mode: app_commands.Choice[str]):
+    guild_id = interaction.guild_id
+    if mode.value == "on":
+        autotalk_guilds.add(guild_id)
+        await interaction.response.send_message(
+            "Đã bật autotalk cho cả server: t sẽ trả lời mọi tin nhắn ở mọi kênh, không cần ping."
+        )
+    else:
+        autotalk_guilds.discard(guild_id)
+        await interaction.response.send_message(
+            "Đã tắt autotalk: giờ phải ping t, hoặc nhắn ở kênh nằm trong whitelist."
+        )
+
+
 @bot.event
 async def on_ready():
+    global commands_synced
     print(f"Bot đã online: {bot.user}")
+    if not commands_synced:
+        try:
+            await tree.sync()  # đăng ký slash command (chỉ làm 1 lần mỗi lần chạy)
+            commands_synced = True
+            print("[Slash] Đã sync lệnh /autotalk")
+        except Exception as e:
+            print(f"[Slash] Lỗi sync lệnh: {e}")
 
 
 @bot.event
@@ -244,9 +289,11 @@ async def on_message(message):
         return
 
     is_free_chat_channel = message.channel.id in FREE_CHAT_CHANNEL_IDS
+    autotalk_on = is_autotalk(message.channel)
     mentioned = bot.user in message.mentions
 
-    if not is_free_chat_channel and not mentioned and not message.content.startswith("!ai "):
+    # autotalk on: trả lời tất cả, bỏ qua ping và whitelist
+    if not autotalk_on and not is_free_chat_channel and not mentioned and not message.content.startswith("!ai "):
         return
 
     user_text = clean_user_text(message.content)
