@@ -57,7 +57,7 @@ ai_client = AsyncOpenAI(
     base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
 )
 
-intents = discord.Intents.default()
+intents = discord.Intents.default()  # đã gồm voice_states, cần cho join/leave voice
 intents.message_content = True
 bot = discord.Client(intents=intents)
 tree = app_commands.CommandTree(bot)  # để đăng ký slash command
@@ -250,6 +250,70 @@ async def autotalk(interaction: discord.Interaction, mode: app_commands.Choice[s
         )
 
 
+# --- Slash command /join: bot vào voice chat ---
+@tree.command(name="join", description="Cho bot vào voice chat (kênh bạn đang ngồi, hoặc kênh bạn chọn)")
+@app_commands.describe(channel="Kênh voice muốn bot vào (bỏ trống = kênh voice bạn đang ngồi)")
+@app_commands.guild_only()
+async def join(
+    interaction: discord.Interaction,
+    channel: discord.VoiceChannel | discord.StageChannel | None = None,
+):
+    target = channel
+    if target is None:
+        voice_state = getattr(interaction.user, "voice", None)
+        if voice_state is None or voice_state.channel is None:
+            await interaction.response.send_message(
+                "Mày chưa vào voice nào cả. Vào voice trước hoặc chọn kênh trong lệnh /join.",
+                ephemeral=True,
+            )
+            return
+        target = voice_state.channel
+
+    # Kiểm tra bot có quyền vào kênh không
+    perms = target.permissions_for(interaction.guild.me)
+    if not perms.connect:
+        await interaction.response.send_message(
+            f"T không có quyền Connect vào {target.mention}.", ephemeral=True
+        )
+        return
+
+    await interaction.response.defer()  # kết nối voice có thể mất hơn 3 giây
+
+    try:
+        voice_client = interaction.guild.voice_client
+        if voice_client is not None and voice_client.is_connected():
+            if voice_client.channel.id == target.id:
+                await interaction.followup.send(f"T đang ở {target.mention} rồi.")
+                return
+            await voice_client.move_to(target)
+        else:
+            await target.connect(timeout=30.0, reconnect=True)
+        await interaction.followup.send(f"Đã vào {target.mention}.")
+    except asyncio.TimeoutError:
+        await interaction.followup.send("Kết nối voice bị timeout, thử lại sau nhé.")
+    except Exception as e:
+        print(f"[Voice] Lỗi khi join: {e}")
+        await interaction.followup.send(f"Không vào được voice: {e}")
+
+
+# --- Slash command /leave: bot thoát voice chat ---
+@tree.command(name="leave", description="Cho bot thoát khỏi voice chat")
+@app_commands.guild_only()
+async def leave(interaction: discord.Interaction):
+    voice_client = interaction.guild.voice_client
+    if voice_client is None or not voice_client.is_connected():
+        await interaction.response.send_message("T có ở voice nào đâu.", ephemeral=True)
+        return
+
+    channel_name = voice_client.channel.mention
+    try:
+        await voice_client.disconnect(force=True)
+        await interaction.response.send_message(f"Đã thoát khỏi {channel_name}.")
+    except Exception as e:
+        print(f"[Voice] Lỗi khi leave: {e}")
+        await interaction.response.send_message(f"Không thoát được voice: {e}", ephemeral=True)
+
+
 @bot.event
 async def on_ready():
     global commands_synced
@@ -258,7 +322,7 @@ async def on_ready():
         try:
             await tree.sync()  # đăng ký slash command (chỉ làm 1 lần mỗi lần chạy)
             commands_synced = True
-            print("[Slash] Đã sync lệnh /autotalk")
+            print("[Slash] Đã sync lệnh /autotalk, /join, /leave")
         except Exception as e:
             print(f"[Slash] Lỗi sync lệnh: {e}")
 
