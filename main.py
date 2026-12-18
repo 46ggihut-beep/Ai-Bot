@@ -15,7 +15,7 @@ ALLOWED_CHANNEL_IDS = []  # để trống nếu cho phép mọi kênh
 # Các kênh trong danh sách này: bot trả lời MỌI tin nhắn, không cần @bot hay !ai.
 # Lấy ID kênh: bật Developer Mode trong Discord (User Settings > Advanced) rồi
 # chuột phải/nhấn giữ vào kênh > Copy Channel ID.
-FREE_CHAT_CHANNEL_IDS = [1580772395398987776]  # thay bằng ID kênh thật, để trống [] nếu không dùng
+FREE_CHAT_CHANNEL_IDS = []  # thay bằng ID kênh thật, để trống [] nếu không dùng
 SYSTEM_PROMPT = (
     "Bạn là một AI Bot, người bạn AI đang nhắn tin, không phải AI trang trọng. "
     "Nói chuyện tự nhiên, xưng hô kiểu bạn bè (tao/mày, t/m, hoặc mình/bạn tùy ngữ cảnh người nhắn dùng), "
@@ -26,6 +26,17 @@ SYSTEM_PROMPT = (
     "Không cần lịch sự khách sáo kiểu 'dạ vâng ạ', cứ nói chuyện bình thường như hai người bạn nhắn tin qua lại."
 )
 current_system_prompt = SYSTEM_PROMPT  # có thể đổi bằng lệnh !setprompt trong Discord, không cần sửa code
+
+# Ghi chú thêm vào system prompt (luôn được nối vào, kể cả khi dùng !setprompt)
+# để AI biết kênh có nhiều người và phân biệt họ bằng ID.
+MULTI_USER_NOTE = (
+    "\n\nLƯU Ý QUAN TRỌNG: kênh chat này có NHIỀU người cùng nhắn, không phải chỉ một người. "
+    "Mỗi tin nhắn của người dùng bắt đầu bằng thẻ dạng [Tên | ID:số]. "
+    "Mỗi ID là một người khác nhau hoàn toàn. Người mới xuất hiện (ID khác) KHÔNG phải người trước đó, "
+    "đừng nhầm lẫn thông tin, câu chuyện hay sở thích của người này sang người kia. "
+    "Chỉ trả lời người vừa nhắn tin cuối cùng, có thể gọi tên họ nếu cần. "
+    "Tuyệt đối không viết lại thẻ [Tên | ID:số] trong câu trả lời của bạn."
+)
 
 # Model free trên Google AI Studio (Gemini), qua endpoint tương thích OpenAI.
 # Quota free: 15 request/phút, ~1500 request/ngày cho Flash (có thể đổi tùy thời điểm,
@@ -50,6 +61,7 @@ intents.message_content = True
 bot = discord.Client(intents=intents)
 
 chat_history = {}
+history_cutoff = None  # mốc thời gian reset: khi đọc lại tin cũ từ Discord chỉ lấy tin sau mốc này
 
 
 # --- Web server nhỏ chỉ để Render (free tier) thấy app đang "sống" ---
@@ -66,6 +78,61 @@ async def start_web_server():
     port = int(os.environ.get("PORT", 10000))  # Render tự cấp PORT
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
+
+
+def tag_user_text(author, text):
+    """Gắn tên + ID người nhắn vào đầu tin để AI phân biệt được từng người."""
+    return f"[{author.display_name} | ID:{author.id}]: {text}"
+
+
+def clean_user_text(content):
+    """Bỏ mention bot và tiền tố !ai khỏi nội dung tin nhắn."""
+    return content.replace(f"<@{bot.user.id}>", "").replace("!ai ", "").strip()
+
+
+async def load_channel_history(channel, before_message):
+    """Đọc lại các tin nhắn trước đó trong kênh Discord để dựng lịch sử chat
+    (dùng khi bot vừa khởi động lại và chat_history đang trống)."""
+    is_free = channel.id in FREE_CHAT_CHANNEL_IDS
+    history = []
+    try:
+        past_messages = []
+        async for m in channel.history(limit=MAX_HISTORY * 3, before=before_message, after=history_cutoff):
+            past_messages.append(m)
+        past_messages.sort(key=lambda m: m.created_at)  # cũ -> mới
+
+        for m in past_messages:
+            if m.author == bot.user:
+                if m.content:
+                    history.append({"role": "assistant", "content": m.content})
+                continue
+
+            if m.author.bot:
+                continue
+
+            content = m.content or ""
+            if content.startswith("!setprompt ") or content.strip() == "!resetprompt":
+                continue
+
+            # Kênh thường: chỉ lấy tin có gọi bot (@bot hoặc !ai), kênh free chat thì lấy hết
+            addressed = bot.user in m.mentions or content.startswith("!ai ")
+            if not is_free and not addressed:
+                continue
+
+            text = clean_user_text(content)
+            has_image = any(
+                (a.filename or "").lower().endswith(IMAGE_EXTENSIONS) for a in m.attachments
+            )
+            if has_image:
+                text = (text + " [đã gửi kèm ảnh]").strip()
+            if not text:
+                continue
+
+            history.append({"role": "user", "content": tag_user_text(m.author, text)})
+    except Exception as e:
+        print(f"[Lịch sử] Lỗi khi đọc tin nhắn cũ: {e}")
+
+    return history[-MAX_HISTORY:]
 
 
 async def attachments_to_image_blocks(attachments):
@@ -95,7 +162,7 @@ async def generate_reply(history):
     """Gọi OpenRouter bất đồng bộ, tự retry rồi chuyển sang model free khác nếu bị quá tải."""
     last_error = None
 
-    messages = [{"role": "system", "content": current_system_prompt}] + history
+    messages = [{"role": "system", "content": current_system_prompt + MULTI_USER_NOTE}] + history
 
     for model_name in MODEL_FALLBACK_CHAIN:
         for attempt in range(RETRIES_PER_MODEL):
@@ -161,16 +228,18 @@ async def on_message(message):
 
     # Lệnh đổi tính cách bot ngay trong Discord, không cần sửa code/deploy lại.
     # Cách dùng: !setprompt <mô tả tính cách mới>
-    global current_system_prompt
+    global current_system_prompt, history_cutoff
     if message.content.startswith("!setprompt "):
         current_system_prompt = message.content[len("!setprompt "):].strip()
         chat_history.clear()  # xóa lịch sử cũ để tránh lẫn giọng nói cũ/mới
+        history_cutoff = discord.utils.utcnow()  # không đọc lại tin cũ trước thời điểm này
         await message.reply("Đã đổi tính cách bot xong, lịch sử chat cũng được reset.")
         return
 
     if message.content.strip() == "!resetprompt":
         current_system_prompt = SYSTEM_PROMPT
         chat_history.clear()
+        history_cutoff = discord.utils.utcnow()
         await message.reply("Đã đưa bot về tính cách mặc định.")
         return
 
@@ -180,22 +249,29 @@ async def on_message(message):
     if not is_free_chat_channel and not mentioned and not message.content.startswith("!ai "):
         return
 
-    user_text = message.content.replace(f"<@{bot.user.id}>", "").replace("!ai ", "").strip()
+    user_text = clean_user_text(message.content)
 
     image_blocks = await attachments_to_image_blocks(message.attachments)
     if not user_text and not image_blocks:
         return
 
     channel_id = message.channel.id
-    history = chat_history.setdefault(channel_id, [])
+
+    # Kênh chưa có lịch sử trong RAM (vd bot vừa restart) -> đọc lại tin cũ từ Discord
+    if channel_id not in chat_history:
+        chat_history[channel_id] = await load_channel_history(message.channel, message)
+    history = chat_history[channel_id]
 
     if image_blocks:
         # Tin nhắn có ảnh: nội dung là danh sách gồm text + các block ảnh (chuẩn vision)
         content_blocks = image_blocks.copy()
-        content_blocks.append({"type": "text", "text": user_text or "Xem ảnh này giúp t."})
+        content_blocks.append({
+            "type": "text",
+            "text": tag_user_text(message.author, user_text or "Xem ảnh này giúp t."),
+        })
         history.append({"role": "user", "content": content_blocks})
     else:
-        history.append({"role": "user", "content": user_text})
+        history.append({"role": "user", "content": tag_user_text(message.author, user_text)})
     history[:] = history[-MAX_HISTORY:]
 
     async with message.channel.typing():
