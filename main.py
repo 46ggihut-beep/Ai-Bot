@@ -3,6 +3,8 @@ import io
 import re
 import base64
 import asyncio
+import time
+import importlib.util
 import unicodedata
 import aiohttp
 from aiohttp import web
@@ -226,6 +228,8 @@ async def run_tts(guild):
         except Exception as e:
             print(f"[TTS] lỗi tải giọng: {e}")
             continue
+        # mp3 hợp lệ thường bắt đầu bằng b'ID3' hoặc b'\xff\xfb' / b'\xff\xf3'
+        print(f"[TTS] tải được {len(audio)} byte, đầu file: {audio[:4]!r}")
 
         done = asyncio.Event()
 
@@ -247,10 +251,12 @@ async def run_tts(guild):
             continue
 
         print(f"[TTS] đọc: {text}")
+        t0 = time.time()
         try:
             await asyncio.wait_for(done.wait(), timeout=60)
         except asyncio.TimeoutError:
             vc.stop()
+        print(f"[TTS] phát xong sau {time.time() - t0:.1f}s")
 
 
 def speak(guild, text):
@@ -496,15 +502,41 @@ async def leave(interaction: discord.Interaction):
         await interaction.response.send_message(f"Không thoát được voice: {e}", ephemeral=True)
 
 
+@tree.command(name="testtone", description="Phát tiếng bíp 3 giây trong voice để kiểm tra âm thanh")
+@app_commands.guild_only()
+async def testtone(interaction: discord.Interaction):
+    vc = interaction.guild.voice_client
+    if vc is None or not vc.is_connected():
+        await interaction.response.send_message("Cho t vào voice bằng /join trước.", ephemeral=True)
+        return
+    try:
+        if vc.is_playing():
+            vc.stop()
+        src = discord.FFmpegPCMAudio(
+            "sine=frequency=440:duration=3",
+            executable=FFMPEG_EXE,
+            before_options="-f lavfi",
+        )
+        vc.play(src)
+        await interaction.response.send_message("Đang phát tiếng bíp 3 giây.")
+    except Exception as e:
+        await interaction.response.send_message(f"Lỗi: {e}", ephemeral=True)
+
+
 @bot.event
 async def on_ready():
     global commands_synced
     print(f"Bot đã online: {bot.user}")
+    print("discord.py", discord.__version__,
+          "| opus:", discord.opus.is_loaded(),
+          "| PyNaCl:", importlib.util.find_spec("nacl") is not None,
+          "| davey:", importlib.util.find_spec("davey") is not None,
+          "| ffmpeg:", FFMPEG_EXE)
     if not commands_synced:
         try:
             await tree.sync()  # đăng ký slash command (chỉ làm 1 lần mỗi lần chạy)
             commands_synced = True
-            print("[Slash] Đã sync lệnh /autotalk, /join, /leave")
+            print("[Slash] Đã sync lệnh /autotalk, /join, /leave, /testtone")
         except Exception as e:
             print(f"[Slash] Lỗi sync lệnh: {e}")
 
