@@ -51,7 +51,7 @@ MULTI_USER_NOTE = (
 MODEL_FALLBACK_CHAIN = [
     "gemini-3.5-flash-lite",
 ]
-MAX_HISTORY = 1000
+MAX_HISTORY = 50
 
 # Cấu hình retry khi API báo lỗi tạm thời (quá tải / rate limit)
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
