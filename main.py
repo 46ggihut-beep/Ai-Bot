@@ -11,6 +11,9 @@ from aiohttp import web
 import discord
 from discord import app_commands
 from openai import AsyncOpenAI, APIStatusError, APIConnectionError
+from datetime import datetime, timezone, timedelta
+
+VN_TZ = timezone(timedelta(hours=7))
 
 DISCORD_TOKEN = os.environ["DISCORD_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
@@ -369,7 +372,10 @@ async def generate_reply(history):
     """Gọi OpenRouter bất đồng bộ, tự retry rồi chuyển sang model free khác nếu bị quá tải."""
     last_error = None
 
-    messages = [{"role": "system", "content": current_system_prompt + MULTI_USER_NOTE}] + history
+        now = datetime.now(VN_TZ)
+    thu = ["Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy", "Chủ Nhật"][now.weekday()]
+    time_note = f"\n\nBây giờ là {now:%H:%M}, {thu} ngày {now:%d/%m/%Y} (giờ Việt Nam)."
+    messages = [{"role": "system", "content": current_system_prompt + MULTI_USER_NOTE + time_note}] + history
 
     for model_name in MODEL_FALLBACK_CHAIN:
         for attempt in range(RETRIES_PER_MODEL):
